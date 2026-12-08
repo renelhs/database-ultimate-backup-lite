@@ -2,6 +2,7 @@
 
 import datetime
 import os
+import re
 import socket
 import uuid
 
@@ -93,3 +94,63 @@ def cron_time_limit():
         return cron_limit, f"limit_time_real_cron = {cron_limit}"
     return (config['limit_time_real'] or 0,
             f"limit_time_real, applied because limit_time_real_cron is {cron_limit}")
+
+
+MEMORY_FILESYSTEMS = frozenset({'tmpfs', 'ramfs'})
+
+
+def _unescape_mount_field(field):
+    """Decode the octal escapes (``\\040`` for a space) of a /proc/mounts field."""
+    return re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), field)
+
+
+def filesystem_type(path):
+    """Return the type of the filesystem holding *path* (``ext4``, ``tmpfs``…), or None.
+
+    Read from /proc/mounts, so only known on Linux: the mount point is the
+    longest one that contains the resolved path.
+    """
+    try:
+        with open('/proc/mounts', encoding='utf-8', errors='replace') as mounts:
+            lines = mounts.read().splitlines()
+    except OSError:
+        return None
+    target = os.path.realpath(path)
+    best, best_type = None, None
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mount_point = _unescape_mount_field(parts[1])
+        try:
+            inside = os.path.commonpath((mount_point, target)) == mount_point
+        except ValueError:
+            continue
+        if inside and (best is None or len(mount_point) >= len(best)):
+            best, best_type = mount_point, parts[2]
+    return best_type
+
+
+def is_memory_filesystem(path):
+    """Whether *path* is stored in RAM (tmpfs or ramfs), as /tmp is by default since Ubuntu 24.10."""
+    return filesystem_type(path) in MEMORY_FILESYSTEMS
+
+
+def directory_size(path):
+    """Total size in bytes of the regular files under *path*, without following links."""
+    total = 0
+    pending = [path]
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue  # removed meanwhile or unreadable
+        except OSError:
+            continue
+    return total

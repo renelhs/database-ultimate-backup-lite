@@ -40,6 +40,9 @@ class TestTempSweep(TransactionCase):
         tempdir = patch('tempfile.gettempdir', return_value=sandbox.name)
         tempdir.start()
         self.addCleanup(tempdir.stop)
+        roots = patch.object(type(self.Job), '_automatic_work_roots', return_value=[sandbox.name])
+        roots.start()
+        self.addCleanup(roots.stop)
 
     def _make_temp_dir(self, age_seconds, marker=None, prefix='odoo_backup_'):
         """Create a backup-prefixed temp dir aged `age_seconds`. `marker` is

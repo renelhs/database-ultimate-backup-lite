@@ -5,6 +5,30 @@ All notable changes to the Database Ultimate Backup Lite module will be document
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [18.0.1.4.0] - 2026-12-08
+
+### Added
+
+- **Working directory for temporary files**: a new **Working Directory** field (Database Settings tab of the configuration) sets where backups write their temporary files: the database dump and the archive. Leave it empty to let the module choose, which suits most servers.
+- **Check Working Directory** button: shows which directory the next backup would use, its filesystem, its free space and how much space the backup needs. It creates and uploads nothing. The Database Settings tab also shows a notice when the system temporary directory is stored in memory.
+
+### Fixed
+
+- **Backups no longer fill a `/tmp` stored in memory**: since Ubuntu 24.10 and Debian 13, `/tmp` is a tmpfs by default (Ubuntu 26.04 is the first LTS with it). It lives in RAM and is limited to half of it, so large backups failed with "No space left on device" after a server upgrade, and smaller ones used the server's memory. When no working directory is set, the module now uses the system temporary directory only if it is on disk and has room for the backup; otherwise it uses `backup_tmp` in Odoo's data directory, or `/var/tmp`. A tmpfs is used only when no directory on disk has room. `TMPDIR` set to a directory on disk is still used as given. Nothing changes on servers where `/tmp` is on disk and large enough.
+
+### Changed
+
+- **Space is checked before the backup starts**: the module estimates the space the backup needs (the size of the database tables, indexes excluded, plus the filestore) and logs it with the directory used. When no directory has room even for the filestore, the backup fails within seconds, naming each directory and its free space, instead of failing in the middle of the dump.
+- **Clearer disk errors**: "No space left on device" and "Permission denied" errors name the directory in use and, for a tmpfs, explain that it is stored in RAM and how to point backups to a disk. The job form shows the working directory of each backup.
+- **The stale sweep covers every working directory**: the system temporary directory, `backup_tmp` in Odoo's data directory, `/var/tmp`, the configured working directories and those recorded on earlier jobs.
+
+### Upgrade notes
+
+- No new Python dependency. Upgrade the module to add the Working Directory field and the job's recorded directory.
+- Odoo's data directory (`data_dir`) holds the filestore, so it is usually on a disk large enough for backups. Its `backup_tmp` subfolder is created on the first backup that needs it and only holds files while a backup runs.
+
+---
+
 ## [18.0.1.3.4] - 2026-11-10
 
 ### Security

@@ -3,11 +3,15 @@
 import datetime
 import json
 import logging
+import os
 import re
+import tempfile
 
 from odoo import models, fields, api
 from odoo.exceptions import UserError, ValidationError
-from .backup_utils import require_backup_admin, confined_path, utc_datetime
+from .backup_utils import (
+    confined_path, filesystem_type, MEMORY_FILESYSTEMS, require_backup_admin, utc_datetime,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -94,6 +98,17 @@ class BackupConfig(models.Model):
         default='{database}_{timestamp}.{format}',
         help='Template for backup filenames. Available variables: {database}, {timestamp}, {format}'
     )
+    work_directory = fields.Char(
+        string='Working Directory',
+        help="Directory on the Odoo server where backups write their temporary files (the "
+             "database dump and the archive) before uploading them. It needs about the size of "
+             "the database plus the filestore.\n"
+             "Leave empty to choose automatically: the system temporary directory (/tmp, or the "
+             "TMPDIR environment variable when it is set), unless it is stored in memory (tmpfs, "
+             "the default since Ubuntu 24.10 and Debian 13) or lacks space; then a directory in "
+             "Odoo's data directory, or /var/tmp.")
+    work_directory_notice = fields.Text(
+        string='Working Directory Notice', compute='_compute_work_directory_notice')
     verify_backups = fields.Boolean(
         string='Verify Backup Integrity',
         default=True,
@@ -208,6 +223,45 @@ class BackupConfig(models.Model):
             'target': 'current',
         }
     
+    @api.depends('work_directory')
+    def _compute_work_directory_notice(self):
+        system = tempfile.gettempdir()
+        in_memory = filesystem_type(system) in MEMORY_FILESYSTEMS
+        for record in self:
+            if in_memory and not record.work_directory:
+                record.work_directory_notice = (
+                    f"The system temporary directory {system} is stored in memory (tmpfs) on this "
+                    f"server. Backups write their temporary files to a directory on disk instead "
+                    f"when one has enough room. Use Check Working Directory to see which one.")
+            else:
+                record.work_directory_notice = False
+
+    def action_check_work_directory(self):
+        """Read-only check of where the next backup would write its temporary files.
+
+        Estimates the space the backup needs and shows, in a dialog, the
+        directory it would use, its filesystem and its free space. Writes no
+        backup file.
+        """
+        require_backup_admin(self)
+        self.ensure_one()
+        job = self.env['backup.job'].new({
+            'config_id': self.id, 'database_name': self.database_name,
+            'backup_format': self.backup_format,
+            'include_filestore': self.include_filestore and self.backup_format == 'zip',
+        })
+        plan = job._work_directory_plan()
+        check = self.env['backup.work.directory.check'].create(
+            dict(job._work_directory_check_values(plan), config_id=self.id))
+        return {
+            'type': 'ir.actions.act_window',
+            'name': 'Working Directory',
+            'res_model': 'backup.work.directory.check',
+            'res_id': check.id,
+            'view_mode': 'form',
+            'target': 'new',
+        }
+
     def test_providers(self):
         """Test all configured providers."""
         require_backup_admin(self)
@@ -678,6 +732,13 @@ class BackupConfig(models.Model):
                     if email and not re.match(email_pattern, email):
                         raise ValidationError("Invalid email address: %s" % email)
     
+    @api.constrains('work_directory')
+    def _check_work_directory(self):
+        for record in self:
+            path = (record.work_directory or '').strip()
+            if path and (not os.path.isabs(path) or '\x00' in path):
+                raise ValidationError("The working directory must be an absolute path, such as /var/lib/odoo/backup_tmp.")
+
     @api.model_create_multi
     def create(self, vals_list):
         """Override create to validate configuration."""
