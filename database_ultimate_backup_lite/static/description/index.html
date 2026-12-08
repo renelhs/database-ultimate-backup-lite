@@ -642,11 +642,46 @@ limit_time_real_cron = 10800</code></pre>
                              class="tab-pane fade show" id="releases"
                              role="tabpanel">
 
+                            <!-- Version 20.0.1.2.0 -->
+                            <div class="row pt-5 m-0">
+                                <div class="col-md-3">
+                                    <h4 style="font-size:16px; font-weight:600; color:#514F4F; margin:0; line-height:26px;">
+                                        Latest Release 20.0.1.2.0
+                                    </h4>
+                                    <span style="font-size:14px; color:#7A7979; display:block; margin-bottom:20px;">
+                                        December 8, 2026
+                                    </span>
+                                </div>
+                                <div class="col-md-8">
+                                    <div style="padding:0 0 40px">
+                                        <div style="margin:0 0 10px">
+                                            <div style="display:inline-block; padding:4px 12px; color:#fff; background-color:#dc3545; border-radius:20px; margin-right: 8px;">
+                                                Fixed
+                                            </div>
+                                            <div style="display:inline-block; padding:4px 12px; color:#fff; background-color:#28a745; border-radius:20px; margin-right: 8px;">
+                                                Added
+                                            </div>
+                                            <div style="display:inline-block; padding:4px 12px; color:#fff; background-color:#17a2b8; border-radius:20px; margin-right: 8px;">
+                                                Improved
+                                            </div>
+                                        </div>
+                                        <div class="d-flex m-0" style="color:#7A7979;">
+                                            <ul class="pl-3 mb-0">
+                                                <li><strong>Backups work on Ubuntu 26.04 and Debian 13</strong> - these systems keep <code>/tmp</code> in memory (tmpfs), limited to half of the RAM, so large backups failed with "No space left on device" after a server upgrade. Backups now write their temporary files to a directory on disk when <code>/tmp</code> is in memory or too small. Nothing changes on servers where it works today.</li>
+                                                <li><strong>Working Directory</strong> - choose where backups write their temporary files, or leave it empty to let the module choose. The <strong>Check Working Directory</strong> button shows the directory, its free space and how much the backup needs.</li>
+                                                <li><strong>Space checked before starting</strong> - a backup that cannot fit fails within seconds with a clear message, instead of failing in the middle of the dump. Disk errors now name the directory in use and how to fix it.</li>
+                                                <li><strong>Upgrade note</strong> - upgrade the module to add the new field. No new Python packages.</li>
+                                            </ul>
+                                        </div>
+                                    </div>
+                                    <div style="padding:0 0 0; border-bottom:1px solid #E3E3E3"></div>
+                                </div>
+                            </div>
                             <!-- Version 20.0.1.1.5 -->
                             <div class="row pt-5 m-0">
                                 <div class="col-md-3">
                                     <h4 style="font-size:16px; font-weight:600; color:#514F4F; margin:0; line-height:26px;">
-                                        Latest Release 20.0.1.1.5
+                                        Version 20.0.1.1.5
                                     </h4>
                                     <span style="font-size:14px; color:#7A7979; display:block; margin-bottom:20px;">
                                         November 10, 2026
@@ -975,7 +1010,7 @@ limit_time_real_cron = 10800</code></pre>
 
 <div class="footer" style="text-align: center; padding: 40px 20px; color: #777; font-size: 0.9em; background-color: #f9f9f9; margin-top: 40px;">
     <p style="margin: 5px 0;"><strong>Database Ultimate Backup Lite for Odoo 20.0</strong></p>
-    <p style="margin: 5px 0;">Version 1.1.5 | Licensed under MIT | Free</p>
+    <p style="margin: 5px 0;">Version 1.2.0 | Licensed under MIT | Free</p>
     <p style="margin: 5px 0;">Developed by René Hechavarría</p>
     <p style="margin-top: 15px; font-style: italic;">
         Free local &amp; SFTP backup solution with automated scheduling,

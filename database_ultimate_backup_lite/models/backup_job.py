@@ -23,11 +23,24 @@ import odoo.sql_db
 from odoo import models, fields, api, tools
 from odoo.exceptions import UserError
 from .backup_utils import (
-    cron_time_limit, process_origin, process_token, require_backup_admin, validate_filename,
+    cron_time_limit, directory_size, filesystem_type, MEMORY_FILESYSTEMS, process_origin,
+    process_token, require_backup_admin, validate_filename,
 )
 from odoo.tools.misc import exec_pg_environ, find_pg_tool
 
 _logger = logging.getLogger(__name__)
+
+
+def _size(num_bytes):
+    """Human-readable size that also reads well for zero (human_size gives False)."""
+    return tools.human_size(num_bytes) or '0 bytes'
+
+
+def _describe_filesystem(probe, suffix=''):
+    """'tmpfs, in memory' + suffix, 'ext4' + suffix, or '' when the type is unknown (not Linux)."""
+    if not probe['fstype']:
+        return ''
+    return probe['fstype'] + (', in memory' if probe['memory'] else '') + suffix
 
 
 class BackupJob(models.Model):
@@ -143,6 +156,10 @@ class BackupJob(models.Model):
     )
     
     backup_sha256 = fields.Char(string='Archive SHA-256', readonly=True)
+    work_directory = fields.Char(
+        string='Working Directory', readonly=True,
+        help='Directory on the Odoo server where this backup wrote its temporary files '
+             '(database dump and archive) before uploading them.')
 
     # Verification
     verification_status = fields.Selection([
@@ -209,14 +226,278 @@ class BackupJob(models.Model):
             else:
                 record.backup_size_human = ''
     
-    # Prefixes used for every temp dir this module creates under /tmp. The
-    # safety sweep keys off these to avoid touching anything else.
+    # Prefixes used for every temp dir this module creates in a working
+    # directory. The safety sweep keys off these to avoid touching anything else.
     _TEMP_DIR_PREFIXES = ('odoo_backup_', 'odoo_backup_dump_')
 
     # Marker file written inside every temp dir, naming the process that
     # created it, so the stale sweep can tell an in-progress backup (owner
     # still running) from the leftover of a killed or reloaded Odoo process.
     _TEMP_OWNER_MARKER = '.odoo_backup_owner'
+
+    # Subdirectory of Odoo's data directory used for temporary files when the
+    # system temp dir is in memory or too small. It is on the disk that already
+    # holds the filestore, and Odoo can always write there.
+    _DATA_DIR_WORK_SUBDIR = 'backup_tmp'
+
+    # Last automatic choice: on disk on most Linux systems, even when /tmp is a tmpfs.
+    _FALLBACK_WORK_ROOTS = ('/var/tmp',)
+
+    # Odoo's plain SQL dumps shrink to about a quarter, or less, when
+    # compressed (ZIP deflate, pg_dump --format=c).
+    _SQL_COMPRESSION_RATIO = 0.25
+
+    # Start of the message raised when no directory has room for a backup.
+    _NO_ROOM_PREFIX = "Not enough space for this backup's temporary files"
+
+    # ------------------------------------------------------------------
+    # Working directory (where a backup writes its temporary files)
+    # ------------------------------------------------------------------
+
+    @api.model
+    def _automatic_work_roots(self):
+        """Directories tried in order when no working directory is set: the
+        system temp dir, then a directory in Odoo's data dir, then /var/tmp."""
+        roots = [tempfile.gettempdir()]
+        data_dir = tools.config['data_dir']
+        if data_dir:
+            roots.append(os.path.join(data_dir, self._DATA_DIR_WORK_SUBDIR))
+        roots.extend(self._FALLBACK_WORK_ROOTS)
+        unique, seen = [], set()
+        for root in roots:
+            key = os.path.realpath(root)
+            if key not in seen:
+                seen.add(key)
+                unique.append(root)
+        return unique
+
+    def _database_table_bytes(self):
+        """Size of the tables to dump, TOAST data included and indexes excluded
+        (pg_dump writes no index data), or None when it cannot be read."""
+        try:
+            db = odoo.sql_db.db_connect(self.database_name)
+            with db.cursor() as cr:
+                cr.execute("""
+                    SELECT COALESCE(sum(pg_total_relation_size(oid) - pg_indexes_size(oid)), 0)
+                    FROM pg_class
+                    WHERE relkind = 'r'
+                      AND relnamespace NOT IN ('pg_catalog'::regnamespace,
+                                               'information_schema'::regnamespace)
+                """)
+                return int(cr.fetchone()[0])
+        except Exception as error:
+            _logger.warning("Could not read the size of database %s: %s", self.database_name, error)
+            return None
+
+    def _estimate_work_space(self):
+        """Return ``(minimum, expected)``: bytes this backup writes at once in its working directory.
+
+        ``minimum`` is certain: the filestore is stored uncompressed in the
+        ZIP. ``expected`` adds the plain SQL dump, estimated from the size of
+        the tables, and its compressed copy in the archive; it is None when
+        the database size cannot be read.
+        """
+        filestore = 0
+        if self.backup_format == 'zip' and self.include_filestore:
+            path = tools.config.filestore(self.database_name)
+            if os.path.isdir(path):
+                filestore = directory_size(path)
+        minimum = filestore
+        sql = self._database_table_bytes()
+        if sql is None:
+            return minimum, None
+        compressed = int(sql * self._SQL_COMPRESSION_RATIO)
+        if self.backup_format == 'zip':
+            # dump.sql exists next to the archive until the archive is complete.
+            expected = sql + compressed + filestore
+        else:
+            expected = compressed  # pg_dump streams into the archive
+        return minimum, max(expected, minimum)
+
+    @staticmethod
+    def _probe_work_directory(path, label):
+        """Describe a candidate working directory, creating it when it is missing."""
+        probe = {'path': path, 'label': label, 'usable': False, 'reason': '',
+                 'free': 0, 'fstype': None, 'memory': False}
+        try:
+            os.makedirs(path, mode=0o700, exist_ok=True)
+            if not os.path.isdir(path):
+                probe['reason'] = 'not a directory'
+                return probe
+            if not os.access(path, os.W_OK | os.X_OK):
+                probe['reason'] = 'the Odoo user cannot write to it'
+                return probe
+            probe['free'] = shutil.disk_usage(path).free
+        except OSError as error:
+            probe['reason'] = error.strerror or str(error)
+            return probe
+        probe['fstype'] = filesystem_type(path)
+        probe['memory'] = probe['fstype'] in MEMORY_FILESYSTEMS
+        probe['usable'] = True
+        return probe
+
+    @staticmethod
+    def _describe_work_directory(probe):
+        """'/tmp (tmpfs, in memory, 3.9 GB free)' or '/data (cannot be used: …)'.
+
+        The filesystem type is only known on Linux; elsewhere it is left out.
+        """
+        if not probe['usable']:
+            return f"{probe['path']} (cannot be used: {probe['reason']})"
+        return f"{probe['path']} ({_describe_filesystem(probe, ', ')}{_size(probe['free'])} free)"
+
+    def _work_directory_plan(self):
+        """Decide where this backup writes its temporary files, without raising.
+
+        Returns a dict with the ``chosen`` probe (None when no directory has
+        room for the minimum), every ``probes`` made, the ``minimum`` and
+        ``expected`` sizes, whether the directory was set ``explicit``ly
+        (the configuration's Working Directory or TMPDIR, used as given) and
+        the ``system`` temp dir probe when the choice was automatic.
+
+        Automatic order: a directory on disk with room for the expected size
+        (the system temp dir first, so nothing changes where it works today),
+        then a directory in memory with that room, then the directory on disk,
+        or else the largest, that has room for the minimum.
+        """
+        minimum, expected = self._estimate_work_space()
+        configured = (self.config_id.work_directory or '').strip()
+        explicit = True
+        if configured:
+            candidates = [(configured, "set in the configuration")]
+        elif (any(os.environ.get(name) for name in ('TMPDIR', 'TEMP', 'TMP'))
+              and filesystem_type(tempfile.gettempdir()) not in MEMORY_FILESYSTEMS):
+            # TMPDIR in memory is not taken as a choice: pam_tmpdir, for one,
+            # sets it to /tmp/user/<uid>, inside the tmpfs.
+            candidates = [(tempfile.gettempdir(), 'set by the TMPDIR environment variable')]
+        else:
+            explicit = False
+            roots = self._automatic_work_roots()
+            candidates = [(roots[0], 'the system temporary directory')]
+            candidates += [(path, 'chosen automatically') for path in roots[1:]]
+        need = expected if expected is not None else minimum
+        probes, chosen = [], None
+        for path, label in candidates:
+            probe = self._probe_work_directory(path, label)
+            probes.append(probe)
+            if probe['usable'] and not probe['memory'] and probe['free'] >= need:
+                chosen = probe  # later candidates are not even created
+                break
+        usable = [probe for probe in probes if probe['usable'] and probe['free'] >= minimum]
+        if explicit:
+            chosen = usable[0] if usable else None
+        elif not chosen:
+            chosen = (
+                next((p for p in usable if expected is not None and p['free'] >= expected), None)
+                or max(usable, key=lambda p: (not p['memory'], p['free']), default=None)
+            )
+        return {
+            'chosen': chosen, 'probes': probes, 'minimum': minimum, 'expected': expected,
+            'explicit': explicit, 'system': None if explicit else probes[0],
+        }
+
+    @staticmethod
+    def _work_space_text(plan):
+        """'about 3.00 Gb, at least 1.00 Gb', for the log and the check dialog."""
+        minimum, expected = plan['minimum'], plan['expected']
+        if expected is None:
+            return (f"at least {_size(minimum)} (the database size could not be read)"
+                    if minimum else "unknown (the database size could not be read)")
+        text = f"about {_size(expected)}"
+        if minimum:
+            text += f", at least {_size(minimum)}"
+        return text
+
+    def _work_directory_notes(self, plan):
+        """Why the system temp dir was passed over, and warnings about the chosen directory."""
+        chosen, expected, notes = plan['chosen'], plan['expected'], []
+        system = plan['system']
+        if system and system is not chosen:
+            if not system['usable']:
+                why = f"it cannot be used: {system['reason']}"
+            elif system['memory']:
+                why = "it is stored in memory (tmpfs) and would use the server's RAM"
+            else:
+                why = f"it has only {_size(system['free'])} free"
+            notes.append(f"The system temporary directory {system['path']} was not used: {why}.")
+        if chosen['memory']:
+            notes.append(f"Warning: {chosen['path']} is stored in memory (tmpfs): this backup's "
+                         f"temporary files use the server's RAM. Set a Working Directory on disk "
+                         f"in the backup configuration.")
+        if expected is not None and chosen['free'] < expected:
+            notes.append(f"Warning: {chosen['path']} may not have enough free space for this "
+                         f"backup. Free up space, or set a Working Directory with more room.")
+        return notes
+
+    def _work_directory_report(self, plan):
+        """Lines explaining a plan, for the job log."""
+        lines = [f"Temporary files of this backup need {self._work_space_text(plan)}."]
+        chosen = plan['chosen']
+        if chosen:
+            lines.append(f"Working directory: {self._describe_work_directory(chosen)}, {chosen['label']}.")
+            lines += self._work_directory_notes(plan)
+        return lines
+
+    def _work_directory_check_values(self, plan):
+        """Values of the Check Working Directory dialog for a plan."""
+        chosen = plan['chosen']
+        values = {'space_needed': self._work_space_text(plan)}
+        if not chosen:
+            first = plan['probes'][0]
+            if plan['explicit'] and not first['usable']:
+                values.update(
+                    state='no_room',
+                    headline=f"The working directory {first['path']} ({first['label']}) cannot be "
+                             f"used: {first['reason']}.",
+                    details="Fix the path in the Working Directory field, or leave it empty to "
+                            "let the module choose.")
+            else:
+                places = '\n'.join(f"- {self._describe_work_directory(p)}" for p in plan['probes'])
+                values.update(
+                    state='no_room',
+                    headline="No directory has enough free space for this backup's temporary "
+                             "files: the next backup would fail before starting.",
+                    details=f"Directories checked:\n{places}\n\nFree up space, or set a Working "
+                            f"Directory on a disk with enough room.")
+            return values
+        notes = self._work_directory_notes(plan)
+        warned = any(note.startswith('Warning:') for note in notes)
+        label = chosen['label']
+        values.update(
+            state='warning' if warned else 'ready',
+            headline=f"The next backup will write its temporary files to {chosen['path']}.",
+            work_directory=chosen['path'],
+            chosen_by=label[:1].upper() + label[1:],
+            filesystem=_describe_filesystem(chosen) or 'Not detected (only detected on Linux)',
+            free_space=_size(chosen['free']),
+            details='\n'.join(notes) or False,
+        )
+        return values
+
+    def _no_room_message(self, plan):
+        minimum = _size(plan['minimum'])
+        places = '; '.join(self._describe_work_directory(probe) for probe in plan['probes'])
+        if plan['explicit'] and not plan['probes'][0]['usable']:
+            probe = plan['probes'][0]
+            return (f"{self._NO_ROOM_PREFIX}: the working directory {probe['path']} "
+                    f"({probe['label']}) cannot be used: {probe['reason']}.")
+        return (f"{self._NO_ROOM_PREFIX}: it needs at least {minimum}, and no directory has "
+                f"that much free space: {places}. Free up space, or set a Working Directory "
+                f"on a disk with enough room in the backup configuration (Database Settings tab).")
+
+    def _choose_work_directory(self):
+        """Choose and record the directory for this backup's temporary files.
+
+        Raises before any file is written when no directory has room for the
+        minimum this backup certainly needs.
+        """
+        plan = self._work_directory_plan()
+        for line in self._work_directory_report(plan):
+            self._log(line)
+        if not plan['chosen']:
+            raise UserError(self._no_room_message(plan))
+        self.work_directory = plan['chosen']['path']
+        return plan
 
     @api.model_create_multi
     def create(self, vals_list):
@@ -257,14 +538,18 @@ class BackupJob(models.Model):
         # Generate backup filename (no I/O, safe before mkdtemp)
         self.backup_filename = self._generate_backup_filename()
 
-        # Allocate the temp dir up front so the outer finally always owns it.
-        # Previously this was created inside _create_backup_file, so if that
-        # method raised before returning, the outer finally saw temp_dir=None
-        # and only the inner except (with ignore_errors=True) ran — silently
-        # swallowing any cleanup failure.
-        temp_dir = tempfile.mkdtemp(prefix='odoo_backup_')
-        self._mark_temp_dir_owner(temp_dir)
+        temp_dir = None
         try:
+            # Choose where the temporary files go before writing any: the
+            # system temp dir may be in RAM (tmpfs) or too small for this
+            # backup, and failing now costs seconds instead of a whole dump.
+            self._choose_work_directory()
+
+            # Allocate the temp dir up front so the outer finally always owns
+            # it, whichever nested step fails.
+            temp_dir = tempfile.mkdtemp(prefix='odoo_backup_', dir=self.work_directory)
+            self._mark_temp_dir_owner(temp_dir)
+
             # Create backup file inside our temp dir
             backup_file_path = self._create_backup_file(temp_dir)
 
@@ -387,8 +672,7 @@ class BackupJob(models.Model):
         except Exception as e:
             raise UserError(f"Failed to create backup file: {self._format_backup_error(e)}")
 
-    @staticmethod
-    def _format_backup_error(e):
+    def _format_backup_error(self, e):
         """Produce a concise, human-readable message for backup errors.
 
         `shutil.copytree` raises `shutil.Error` with a list of per-file
@@ -397,13 +681,24 @@ class BackupJob(models.Model):
         and fall back to a length-capped string for everything else.
         """
         msg = str(e)
+        if isinstance(e, UserError) and msg.startswith(self._NO_ROOM_PREFIX):
+            return msg  # already explained by _choose_work_directory
+        work_dir = (self.work_directory if self else None) or tempfile.gettempdir()
         if 'No space left on device' in msg or 'Errno 28' in msg:
-            return ("No space left on device while writing temporary files. "
-                    "Free up disk space (typically on /tmp) and retry.")
+            if filesystem_type(work_dir) in MEMORY_FILESYSTEMS:
+                advice = (f"{work_dir} is stored in memory (tmpfs), so its size is limited by "
+                          f"the server's RAM. Set a Working Directory on disk in the backup "
+                          f"configuration, or start Odoo with TMPDIR pointing to a directory "
+                          f"on disk, then retry.")
+            else:
+                advice = (f"Free up space there, or set a Working Directory with more free "
+                          f"space in the backup configuration, then retry.")
+            return (f"No space left on device while writing temporary files in "
+                    f"{work_dir}. {advice}")
         if 'Permission denied' in msg or 'Errno 13' in msg:
-            return ("Permission denied while writing temporary files. "
-                    "Check that the Odoo user can write to /tmp and to the "
-                    "configured local backup paths.")
+            return (f"Permission denied while writing temporary files. "
+                    f"Check that the Odoo user can write to {work_dir} and to the "
+                    f"configured local backup paths.")
         # Generic fallback: cap length so the email stays readable
         max_len = 500
         if len(msg) > max_len:
@@ -523,7 +818,7 @@ class BackupJob(models.Model):
             # zipping, which makes it exist twice on disk at peak (a full copy
             # under /tmp *and* inside the growing zip). On a shared/contended
             # disk that doubled footprint is exactly what runs /tmp out of space.
-            dump_dir = tempfile.mkdtemp(prefix='odoo_backup_dump_')
+            dump_dir = tempfile.mkdtemp(prefix='odoo_backup_dump_', dir=self.work_directory or None)
             self._mark_temp_dir_owner(dump_dir)
             try:
                 # Generate manifest
@@ -871,11 +1166,31 @@ class BackupJob(models.Model):
         # Another start time means the PID was reused by a later process.
         return 'alive' if abs(current - started) < 1 else 'dead'
 
-    @classmethod
-    def _cleanup_stale_temp_files(cls, max_age_seconds=2 * 3600,
+    @api.model
+    def _temp_sweep_roots(self):
+        """Every directory where backups may have left temporary files: the
+        automatic candidates, the configured working directories and those
+        recorded on jobs (a working directory may have been changed since)."""
+        roots = list(self._automatic_work_roots())
+        configs = self.env['backup.config'].sudo().with_context(active_test=False).search(
+            [('work_directory', '!=', False)])
+        roots.extend(configs.mapped('work_directory'))
+        self.flush_model(['work_directory'])
+        self.env.cr.execute("SELECT DISTINCT work_directory FROM backup_job WHERE work_directory IS NOT NULL")
+        roots.extend(row[0] for row in self.env.cr.fetchall())
+        unique, seen = [], set()
+        for root in roots:
+            root = (root or '').strip()
+            if root and os.path.isabs(root) and os.path.realpath(root) not in seen:
+                seen.add(os.path.realpath(root))
+                unique.append(root)
+        return unique
+
+    @api.model
+    def _cleanup_stale_temp_files(self, max_age_seconds=2 * 3600,
                                   hard_max_age_seconds=24 * 3600):
-        """Sweep the system temp dir for leftover backup temp dirs and remove
-        the ones that no longer belong to a running backup.
+        """Sweep the working directories for leftover backup temp dirs and
+        remove the ones that no longer belong to a running backup.
 
         This is the safety net for cases the per-run try/finally can't cover:
         the worker getting SIGKILL'd by the OOM killer, Odoo reloading itself
@@ -891,17 +1206,17 @@ class BackupJob(models.Model):
         - ``unverified``: removed once older than ``hard_max_age_seconds``;
         - ``unknown``: removed once older than ``max_age_seconds``.
         """
-        tmp_root = tempfile.gettempdir()
         now = time.time()
         # 'odoo_backup_*' also matches 'odoo_backup_dump_*': visit each path once.
         paths = {
-            path for prefix in cls._TEMP_DIR_PREFIXES
-            for path in glob.glob(os.path.join(tmp_root, prefix + '*'))
+            path for root in self._temp_sweep_roots()
+            for prefix in self._TEMP_DIR_PREFIXES
+            for path in glob.glob(os.path.join(glob.escape(root), prefix + '*'))
         }
         removed = []
         for path in sorted(paths):
             try:
-                state = cls._temp_dir_owner_state(path)
+                state = self._temp_dir_owner_state(path)
                 if state == 'alive':
                     continue
                 if state != 'dead':
@@ -1006,7 +1321,7 @@ class BackupJob(models.Model):
             if previous_status == 'running' and job.attempt_count >= self._MAX_ATTEMPTS:
                 message = job._stopped_process_message()
                 job.write({'status': 'error', 'error_message': message, 'end_time': fields.Datetime.now()})
-                self._cleanup_stale_temp_files()  # free what the stopped attempts left in /tmp
+                self._cleanup_stale_temp_files()  # free what the stopped attempts left behind
                 result = {'success': False, 'message': message, 'backup_job': job}
             elif not job.config_id.active or not job.config_id.all_providers:
                 result = {'success': False, 'message': 'Configuration or destinations are inactive.', 'backup_job': job}

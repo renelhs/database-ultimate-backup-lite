@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_backup_work_directory_check_form" model="ir.ui.view">
+        <field name="name">backup.work.directory.check.form</field>
+        <field name="model">backup.work.directory.check</field>
+        <field name="arch" type="xml">
+            <form string="Working Directory">
+                <field name="state" invisible="1"/>
+                <div class="alert alert-success" role="status" invisible="state != 'ready'">
+                    <field name="headline" class="oe_inline"/>
+                </div>
+                <div class="alert alert-warning" role="alert" invisible="state != 'warning'">
+                    <field name="headline" class="oe_inline"/>
+                </div>
+                <div class="alert alert-danger" role="alert" invisible="state != 'no_room'">
+                    <field name="headline" class="oe_inline"/>
+                </div>
+                <group>
+                    <field name="work_directory" invisible="not work_directory"/>
+                    <field name="chosen_by" invisible="not chosen_by"/>
+                    <field name="filesystem" invisible="not filesystem"/>
+                    <field name="free_space" invisible="not free_space"/>
+                    <field name="space_needed"/>
+                </group>
+                <field name="details" nolabel="1" invisible="not details"/>
+                <p class="text-muted mt-3 mb-0">
+                    Nothing was written or uploaded. Leave Working Directory empty to let the module
+                    choose a directory on disk with enough room before each backup.
+                </p>
+                <footer>
+                    <button string="Close" special="cancel" class="btn-primary"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+</odoo>
