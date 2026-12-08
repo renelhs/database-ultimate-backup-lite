@@ -224,6 +224,10 @@ limit_memory_hard = 2684354560
 - Reduce retention count or days
 - Run cleanup manually to free space
 
+**"No space left on device while writing temporary files" or "Not enough space for this backup's temporary files"**
+- A backup needs room for the plain SQL dump and the archive at the same time (about the database size plus the filestore). The **Check Working Directory** button of the configuration shows the directory used, its free space and the space the backup needs.
+- Since Ubuntu 24.10 and Debian 13, `/tmp` is stored in RAM (tmpfs) and limited to half of it; check with `findmnt /tmp`. The module then writes its temporary files to `backup_tmp` in Odoo's data directory, or `/var/tmp`, instead. To choose the directory yourself, set **Working Directory** in the configuration (Database Settings tab), or start Odoo with `TMPDIR` pointing to a directory on disk.
+
 **"AsyncSSH library not found"**
 - Install the requirements: `pip install -r /path/to/addons/database_ultimate_backup_lite/requirements.txt`
 - Restart the Odoo service after installation

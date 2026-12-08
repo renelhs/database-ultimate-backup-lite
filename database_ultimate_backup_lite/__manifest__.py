@@ -67,7 +67,7 @@
     'maintainer': "René Hechavarría",
 
     'category': 'Administration',
-    'version': '19.0.1.6.5',
+    'version': '19.0.1.7.0',
 
     # Module dependencies
     'depends': ['base'],
@@ -94,6 +94,7 @@
         'views/backup_config_views.xml',
         'views/backup_job_views.xml',
         'views/backup_provider_views.xml',
+        'wizard/backup_work_directory_check_views.xml',
         'views/menus.xml'
     ],
 

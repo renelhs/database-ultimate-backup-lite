@@ -64,6 +64,7 @@
                             <field name="backup_size_mb" invisible="1"/>
                             <field name="backup_size_human"/>
                             <field name="backup_sha256" invisible="not backup_sha256"/>
+                            <field name="work_directory" invisible="not work_directory"/>
                             <field name="verification_status" widget="badge" decoration-success="verification_status == 'verified'" decoration-danger="verification_status == 'failed'"/>
                         </group>
                     </group>
