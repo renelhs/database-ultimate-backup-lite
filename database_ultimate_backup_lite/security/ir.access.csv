@@ -10,3 +10,4 @@ access_backup_provider_local_admin,backup.provider.local.admin,backup.provider.l
 access_backup_provider_sftp_user,backup.provider.sftp.user,backup.provider.sftp,database_ultimate_backup_lite.group_backup_user,r,
 access_backup_provider_sftp_admin,backup.provider.sftp.admin,backup.provider.sftp,database_ultimate_backup_lite.group_backup_admin,crud,
 access_backup_work_directory_check_admin,backup.work.directory.check.admin,backup.work.directory.check,database_ultimate_backup_lite.group_backup_admin,cru,
+access_backup_job_upload_admin,backup.job.upload.admin,backup.job.upload,database_ultimate_backup_lite.group_backup_admin,crud,

@@ -1,5 +1,22 @@
 # Changelog
 
+## [20.0.1.3.0] - 2026-12-11
+
+### Fixed
+
+- **A stopped upload no longer leaves a duplicate backup that retention never deletes**: when the Odoo process stopped during an upload (a worker killed, a memory limit, a restart), the file could already be at the destination, but the attempt's name was lost with it. The next attempt made a new backup under a new name and uploaded it again, and the first file was never recorded, so the retention policy never deleted it. Right before uploading, each attempt now saves the file's name, size and checksum. The next attempt first looks for that file at each destination: a copy with the same name and size is recorded as the backup, and no new backup is made. When only some destinations hold the file, the job ends as **Warning** and the backup is not made again, since its temporary file is gone. When no destination holds it, the backup runs again as before.
+- **SFTP uploads no longer leave a truncated backup under a valid name**: an upload stopped in the middle left a partial file under the backup's own name, which looked like a finished backup. Files are now uploaded as `.<name>.part` and renamed when complete. Before the next attempt, the module removes the partial copies of the stopped attempt's file, and deletes a copy whose size does not match. Only that file is touched, never another backup or an upload in progress.
+
+### Changed
+
+- **Local destinations stage copies under the backup's name** (`.<name>.<random>.part`), and the retention cleanup removes staging copies left untouched for a day, including the `.upload-*` copies of earlier versions.
+- **Less CPU time and disk reads per backup**: files are copied into the archive in 1 MiB blocks instead of 8 KiB, and local destinations check their copy by comparing it with the archive once, instead of computing the SHA-256 of both files in 4 KiB blocks.
+
+### Upgrade notes
+
+- Upgrade the module: it adds a small table that holds what an attempt is uploading until the attempt ends. No new Python dependency.
+- Duplicates left before this version cannot be told apart from your own files, because their names were never recorded: the module never deletes them. Delete them by hand.
+
 ## [20.0.1.2.1] - 2026-12-09
 
 ### Fixed
