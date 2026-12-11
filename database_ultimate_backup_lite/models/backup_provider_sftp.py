@@ -271,25 +271,38 @@ class BackupProviderSftp(models.Model):
                 if self.create_remote_dirs:
                     await sftp.makedirs(self.remote_directory, exist_ok=True)
 
-                # Upload file
+                # Upload under a partial name and rename it once complete: a
+                # stopped process must never leave a truncated file under a
+                # name that looks like a finished backup.
                 remote_path = f"{self.remote_directory}/{remote_filename}"
-
-                # Use AsyncSSH's high-performance upload
-                await sftp.put(
-                    backup_file_path,
-                    remote_path,
-                    preserve=self.preserve_file_permissions
-                )
-
-                # Verify upload by checking file size
+                partial_path = f"{self.remote_directory}/{self._partial_upload_name(remote_filename)}"
                 local_stats = os.stat(backup_file_path)
-                remote_stats = await sftp.stat(remote_path)
-
-                if local_stats.st_size != remote_stats.size:
-                    raise UserError(
-                        "Upload verification failed. Local size: %d, Remote size: %d"
-                        % (local_stats.st_size, remote_stats.size)
+                try:
+                    # Use AsyncSSH's high-performance upload
+                    await sftp.put(
+                        backup_file_path,
+                        partial_path,
+                        preserve=self.preserve_file_permissions,
                     )
+
+                    # Verify upload by checking file size
+                    partial_stats = await sftp.stat(partial_path)
+                    if local_stats.st_size != partial_stats.size:
+                        raise UserError(
+                            "Upload verification failed. Local size: %d, Remote size: %d"
+                            % (local_stats.st_size, partial_stats.size)
+                        )
+                    await sftp.rename(partial_path, remote_path)
+                except Exception:
+                    # Not on a timeout (cancellation): waiting on a stalled
+                    # server here would outlast it. The queue removes the
+                    # partial file before the next attempt.
+                    try:
+                        await sftp.remove(partial_path)
+                    except Exception:  # nothing was written, or the connection is gone
+                        pass
+                    raise
+                remote_stats = await sftp.stat(remote_path)
 
                 return {
                     'success': True,
@@ -467,6 +480,34 @@ class BackupProviderSftp(models.Model):
                         'success': False,
                         'message': "Backup file not found: %s" % remote_path
                     }
+
+    def discard_partial_upload(self, remote_filename):
+        """Remove the partial file an upload of ``remote_filename`` left behind."""
+        require_backup_admin(self)
+        validate_filename(remote_filename)
+        self.ensure_one()
+        if not asyncssh:
+            return 0
+        return asyncio.run(asyncio.wait_for(
+            self._async_discard_partial_upload(remote_filename),
+            timeout=self.transfer_timeout or None))
+
+    async def _async_discard_partial_upload(self, remote_filename):
+        partial_path = f"{self.remote_directory}/{self._partial_upload_name(remote_filename)}"
+        async with asyncssh.connect(
+            self.hostname,
+            port=self.port,
+            username=self.username,
+            **self._get_connection_options()
+        ) as conn:
+            self._pin_server_host_key(conn)
+            async with conn.start_sftp_client() as sftp:
+                try:
+                    await sftp.remove(partial_path)
+                except asyncssh.SFTPNoSuchFile:
+                    return 0
+                _logger.info("Removed an unfinished SFTP upload: %s", partial_path)
+                return 1
 
     def get_storage_info(self):
         """Get SFTP storage information."""
