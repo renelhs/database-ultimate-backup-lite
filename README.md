@@ -211,6 +211,61 @@ limit_memory_hard = 2684354560
 - **Memory:** keep both memory limits at least at Odoo's defaults (2 GB soft, 2.5 GB hard). They limit virtual memory per worker, not physical RAM; lower values can make backups fail with "Cannot allocate memory".
 - **Comments:** `odoo.conf` only accepts comments on their own line (starting with `;` or `#`). A line such as `limit_memory_hard = 2684354560 ; 2.5 GB` keeps the comment as part of the value and Odoo fails to start.
 
+## Unreferenced Filestore Files
+
+Every ZIP backup that includes the filestore writes a line like this to its log:
+
+```
+Filestore: 152,310 files (48.20 Gb) added to the backup. 109,412 of them (21.00 Gb) are not used by any attachment. Odoo does not remove them on its own. They are still in this backup; see "Unreferenced Filestore Files" in the README.
+```
+
+**Where these files come from.** Odoo stores the content of each attachment in the filestore, in a file named after its SHA-1 checksum (`ab/ab12...`). Odoo marks a file in the filestore's `checklist` folder when it writes the file and when an attachment is deleted through Odoo. The daily scheduled action **Base: Auto-vacuum internal data** then deletes the marked files that no attachment uses and clears the mark of the others. Odoo never looks at unmarked files, so it keeps forever a file whose last attachment goes away without marking it, for example:
+
+- attachments deleted with SQL (`DELETE FROM ir_attachment`), by hand, by a third-party module or by a migration script;
+- a filestore copied or restored from another database, or from an older copy of this one;
+- a `checklist` folder lost when the filestore was copied or restored without it;
+- on Odoo 18 and 19, a worker stopped between writing a file and marking it.
+
+When the line says that files are marked for Odoo's own cleanup but they stay from one backup to the next, that cleanup is not running. Check that **Base: Auto-vacuum internal data** is active and does not fail, and whether attachments are stored in the database (system parameter `ir_attachment.location` set to `db`), where Odoo skips it.
+
+**Why the backup keeps them.** A file that no attachment uses is not needed to restore the database. But the module cannot tell a leftover from the only copy of a document deleted by mistake, so every backup contains the whole filestore, and the line only shows how much space these files take. Only files named like Odoo's attachment files are counted: the `checklist` and `upload` folders, and folders written by other modules, never are. The figures are read just before the filestore is archived, so attachments created while the backup runs can shift them slightly.
+
+**Listing them.** In Odoo's shell (`odoo-bin shell -c <config file> -d <database>`):
+
+```python
+import os, re
+filestore = env['ir.attachment']._filestore()
+env.cr.execute("SELECT DISTINCT store_fname FROM ir_attachment WHERE store_fname IS NOT NULL")
+used = {name for name, in env.cr.fetchall()}
+attachment_file = re.compile(r'([0-9a-f]{2})/\1[0-9a-f]{38}')
+unused = []
+for folder in sorted(os.listdir(filestore)):
+    if not re.fullmatch(r'[0-9a-f]{2}', folder):
+        continue
+    for name in os.listdir(os.path.join(filestore, folder)):
+        fname = f'{folder}/{name}'
+        if attachment_file.fullmatch(fname) and fname not in used:
+            unused.append((fname, os.path.getsize(os.path.join(filestore, fname))))
+print(len(unused), 'files,', round(sum(size for _, size in unused) / 1024 ** 3, 2), 'GB')
+```
+
+**Removing them (optional, at your own risk).** The module never deletes them. To recover the space:
+
+1. Make a backup and check that it restores.
+2. Stop Odoo: every server and worker that uses this database. A new attachment with the same content as an unused file reuses that file, so files must not be moved while Odoo runs.
+3. Move the files out of the filestore to a folder that you keep; do not delete them. In the same shell, after the listing above:
+
+   ```python
+   import shutil
+   quarantine = '/var/backups/odoo-unused-files'  # outside the filestore
+   for fname, _size in unused:
+       target = os.path.join(quarantine, fname)
+       os.makedirs(os.path.dirname(target), exist_ok=True)
+       shutil.move(os.path.join(filestore, fname), target)
+   ```
+
+4. Start Odoo and use it for a while. If a document or an image shows as empty, move its file back to the same folder of the filestore.
+
 ## Troubleshooting
 
 ### Common Issues
