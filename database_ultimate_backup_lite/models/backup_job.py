@@ -24,8 +24,8 @@ from odoo import SUPERUSER_ID, models, fields, api, tools
 from odoo.modules.registry import Registry
 from odoo.exceptions import UserError
 from .backup_utils import (
-    cron_time_limit, directory_size, filesystem_type, MEMORY_FILESYSTEMS, process_origin,
-    process_token, require_backup_admin, suspended_cpu_limit, validate_filename,
+    cron_time_limit, directory_size, filesystem_type, FilestoreUsage, MEMORY_FILESYSTEMS,
+    process_origin, process_token, require_backup_admin, suspended_cpu_limit, validate_filename,
 )
 from odoo.tools.misc import exec_pg_environ, find_pg_tool
 
@@ -1072,6 +1072,8 @@ class BackupJob(models.Model):
                                compress_type=zipfile.ZIP_DEFLATED)
             if not with_filestore or not os.path.exists(filestore):
                 return
+            # Count files no attachment uses (log only, the archive is unchanged).
+            usage = self._filestore_usage(db_name)
             filestore_root = os.path.realpath(filestore)
             for dirpath, _dirnames, filenames in os.walk(filestore):
                 for fname in filenames:
@@ -1087,7 +1089,7 @@ class BackupJob(models.Model):
                     except ValueError:
                         continue
                     try:
-                        self._zip_add_file(zf, real_fpath, arcname)
+                        size = self._zip_add_file(zf, real_fpath, arcname)
                     except FileNotFoundError:
                         # The attachment was unlinked (gc/vacuum) between
                         # os.walk listing it and us reading it. It is no longer
@@ -1097,6 +1099,28 @@ class BackupJob(models.Model):
                             "Skipping filestore file removed mid-backup: %s",
                             fpath,
                         )
+                        continue
+                    if usage is not None:
+                        usage.add(os.path.relpath(fpath, filestore), size)
+            if usage is not None:
+                self._log(usage.summary())
+
+    def _filestore_usage(self, db_name):
+        """Return a FilestoreUsage for *db_name*, or None when its attachments can't be read.
+
+        Read through a new cursor, right before the filestore is zipped, so
+        attachments committed while pg_dump ran count as used. The figures
+        are informational and must never fail the backup.
+        """
+        try:
+            with odoo.sql_db.db_connect(db_name).cursor() as cr:
+                cr.execute("SELECT DISTINCT store_fname FROM ir_attachment "
+                           "WHERE store_fname IS NOT NULL")
+                return FilestoreUsage(name for name, in cr.fetchall())
+        except Exception:
+            _logger.warning("Could not read the attachments of %s to count unused "
+                            "filestore files", db_name, exc_info=True)
+            return None
     
     _ZIP_COPY_BUFFER = 1024 * 1024
 
@@ -1112,6 +1136,7 @@ class BackupJob(models.Model):
         zinfo.compress_type = zf.compression if compress_type is None else compress_type
         with open(path, 'rb') as source, zf.open(zinfo, 'w') as target:
             shutil.copyfileobj(source, target, cls._ZIP_COPY_BUFFER)
+        return zinfo.file_size
 
     def _verify_backup_integrity(self, backup_file_path):
         """Verify backup file integrity."""

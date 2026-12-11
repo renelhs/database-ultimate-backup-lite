@@ -5,6 +5,18 @@ All notable changes to the Database Ultimate Backup Lite module will be document
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [18.0.1.5.1] - 2026-12-11
+
+### Added
+
+- **Filestore figures in the backup log**: each ZIP backup that includes the filestore now logs how many files it archived and their size, how many of them no attachment uses, and how many of those Odoo will remove on its own. Odoo removes only the files of attachments deleted through Odoo; files left by attachments deleted with SQL or by a migration script, or by a filestore copied from another database, stay forever. The backup still archives them, because the module cannot tell a leftover from the only copy of a document deleted by mistake. The new README section "Unreferenced Filestore Files" explains where they come from, how to list them and how to move them out of the filestore safely.
+
+### Notes
+
+- **Upgrade note:** no database change and no new Python dependency. Backups contain the same files as before.
+
+---
+
 ## [18.0.1.5.0] - 2026-12-11
 
 ### Fixed
