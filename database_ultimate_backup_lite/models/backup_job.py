@@ -20,7 +20,8 @@ import psycopg2.errors
 import odoo.release
 from odoo.service.db import exp_db_exist
 import odoo.sql_db
-from odoo import models, fields, api, tools
+from odoo import SUPERUSER_ID, models, fields, api, tools
+from odoo.modules.registry import Registry
 from odoo.exceptions import UserError
 from .backup_utils import (
     cron_time_limit, directory_size, filesystem_type, MEMORY_FILESYSTEMS, process_origin,
@@ -29,6 +30,38 @@ from .backup_utils import (
 from odoo.tools.misc import exec_pg_environ, find_pg_tool
 
 _logger = logging.getLogger(__name__)
+
+
+class BackupJobUpload(models.Model):
+    """What a backup attempt is about to upload, saved before the upload starts.
+
+    The queue holds the job's row lock until the attempt ends, and a process
+    that stops loses everything that attempt wrote to the job. This record is
+    written and committed through a second cursor right before the upload, so
+    the next attempt knows the file name, size and checksums the stopped one
+    was sending, finds that file at each destination and records it instead of
+    making and uploading another backup.
+
+    ``job_id`` is a plain integer on purpose: a foreign key would make the
+    insert wait for the job's row lock, held by the very attempt writing it.
+    """
+    _name = 'backup.job.upload'
+    _description = 'Backup Upload Started'
+    _order = 'id desc'
+
+    job_id = fields.Integer(required=True, index=True, readonly=True)
+    attempt = fields.Integer(readonly=True)
+    filename = fields.Char(required=True, readonly=True)
+    info = fields.Text(readonly=True, help='JSON: size in bytes and the job values to restore.')
+
+    @api.autovacuum
+    def _gc_finished_uploads(self):
+        """Drop records of jobs that are no longer running (deleted ones included)."""
+        self.env.cr.execute("""
+            DELETE FROM backup_job_upload u
+            WHERE u.create_date < now() AT TIME ZONE 'UTC' - interval '1 day'
+              AND NOT EXISTS (SELECT 1 FROM backup_job j WHERE j.id = u.job_id AND j.status = 'running')
+        """)
 
 
 def _size(num_bytes):
@@ -574,7 +607,9 @@ class BackupJob(models.Model):
                     digest.update(chunk)
             self.backup_sha256 = digest.hexdigest()
 
-            # Upload to storage providers
+            # Upload to storage providers, saving first what is about to be
+            # sent so a stopped process does not cost a second backup.
+            self._record_upload_start(backup_file_path)
             provider_results = self._upload_to_providers(backup_file_path)
             self.provider_results = self._serialize_provider_results(provider_results)
 
@@ -625,6 +660,138 @@ class BackupJob(models.Model):
             # exception by re-raising.
             self._safe_rmtree(temp_dir, label='backup temp dir')
     
+    # Job values a recovered upload restores: everything _process_backup
+    # records about the archive before uploading it.
+    _UPLOAD_FIELDS = (
+        'backup_filename', 'backup_format', 'include_filestore', 'backup_size_mb', 'backup_sha256',
+        'verification_status', 'verification_details', 'work_directory',
+    )
+
+    def _upload_record_cursor(self):
+        """A cursor of its own, so the record is committed while the job stays locked."""
+        return Registry(self.env.cr.dbname).cursor()
+
+    def _record_upload_start(self, backup_file_path):
+        """Commit what this attempt is about to upload (see backup.job.upload).
+
+        Only attempts started by the queue are recorded: only the queue
+        starts an attempt again after its process stopped. A failure here is
+        logged and the backup goes on, as it did before this record existed.
+        """
+        self.ensure_one()
+        if not self.env.context.get('backup_queue_attempt'):
+            return
+        values = {}
+        for name in self._UPLOAD_FIELDS:
+            value = self[name]
+            if self._fields[name].type == 'datetime':
+                value = fields.Datetime.to_string(value) if value else False
+            values[name] = value
+        info = {'size_bytes': os.path.getsize(backup_file_path), 'job': values}
+        try:
+            with self._upload_record_cursor() as cr:
+                env = api.Environment(cr, SUPERUSER_ID, {})
+                env['backup.job.upload'].create({
+                    'job_id': self.id, 'attempt': self.attempt_count,
+                    'filename': self.backup_filename, 'info': json.dumps(info),
+                })
+                cr.commit()
+        except Exception as error:
+            _logger.exception("Backup job %s: could not record the upload before it started", self.id)
+            self._log(f"Could not record the upload before it started ({error}): if this attempt "
+                      f"stops, the next one makes a new backup.")
+
+    def _recover_stopped_upload(self):
+        """Look at each destination for the file a stopped attempt was uploading.
+
+        Uses the record that attempt committed before its upload (see
+        backup.job.upload). A copy with the recorded name and size is
+        complete: every destination writes under a temporary name or makes the
+        file visible only once whole. It is recorded as the outcome of this
+        job, so retention sees it, and no new backup is made. A copy of
+        another size is a truncated upload of this same file and is deleted,
+        and so are its partial files.
+
+        Returns the job result when at least one destination holds the file
+        (status ``warning`` when not all do), or None when none does: the
+        queue then starts the backup again or gives up, as before.
+        """
+        self.ensure_one()
+        Upload = self.env['backup.job.upload'].sudo()
+        record = Upload.search([('job_id', '=', self.id)], limit=1)
+        if not record:
+            return None
+        filename = record.filename
+        try:
+            info = json.loads(record.info or '{}')
+            size = int(info['size_bytes'])
+            values = dict(info['job'])
+            validate_filename(filename)
+        except (ValueError, TypeError, KeyError) as error:
+            self._log(f"Ignoring an unreadable record of the stopped upload: {error}")
+            Upload.search([('job_id', '=', self.id)]).unlink()
+            return None
+        self._log(f"Looking for {filename} ({tools.human_size(size)}), which attempt "
+                  f"{record.attempt} was uploading, at each destination")
+        results = {}
+        for provider in self.config_id.all_providers:
+            key = f'{provider._name}:{provider.id}'
+            try:
+                copies = [backup for backup in provider.list_backups(prefix=filename)
+                          if backup.get('filename') == filename]
+            except Exception as error:
+                self._log(f"Could not look for it on {provider.name}: {error}")
+                results[key] = {'success': False, 'provider_name': provider.name, 'metadata': {},
+                                'message': f"Could not check whether the stopped attempt finished "
+                                           f"this upload: {error}"}
+                continue
+            complete = next((copy for copy in copies if copy.get('size_bytes') == size), None)
+            for copy in copies:
+                if copy is complete:
+                    continue
+                outcome = provider.delete_backup(filename, backup_info=copy)
+                self._log(f"{provider.name}: deleted a truncated copy of {filename} "
+                          f"({_size(copy.get('size_bytes') or 0)})" if outcome.get('success') else
+                          f"{provider.name}: could not delete a truncated copy of {filename}: "
+                          f"{outcome.get('message')}")
+            try:
+                removed = provider.discard_partial_upload(filename)
+                if removed:
+                    self._log(f"{provider.name}: removed {removed} unfinished upload(s) of {filename}")
+            except Exception as error:
+                self._log(f"{provider.name}: could not remove the unfinished upload of {filename}: {error}")
+            if complete:
+                self._log(f"{provider.name}: found the complete file, uploaded before the process stopped")
+                results[key] = {'success': True, 'provider_name': provider.name, 'metadata': complete,
+                                'recovered': True,
+                                'message': "Uploaded by the stopped attempt and found complete."}
+            else:
+                self._log(f"{provider.name}: the stopped attempt did not finish this upload")
+                results[key] = {'success': False, 'provider_name': provider.name, 'metadata': {},
+                                'message': "The Odoo process stopped before this upload finished."}
+        Upload.search([('job_id', '=', self.id)]).unlink()
+        found = sum(1 for result in results.values() if result['success'])
+        if not found:
+            return None
+        total = len(self.config_id.all_providers)
+        values.update({
+            'provider_results': self._serialize_provider_results(results),
+            'end_time': fields.Datetime.now(),
+            'status': 'success' if found == total else 'warning',
+            'error_message': False if found == total else (
+                f"Only {found}/{total} provider uploads succeeded: the Odoo process stopped during "
+                f"the upload, and the backup was not made again because its temporary file was gone."),
+        })
+        self.write(values)
+        self._log(f"Recorded the backup the stopped attempt uploaded ({found}/{total} destinations); "
+                  f"no new backup was made.")
+        return {
+            'success': True,
+            'message': self.error_message or 'Backup completed successfully',
+            'backup_job': self,
+            'provider_results': results,
+        }
+
     def _generate_backup_filename(self):
         """Generate backup filename based on template."""
         template = self.config_id.backup_name_template or '{database}_{timestamp}.{format}'
@@ -899,14 +1066,10 @@ class BackupJob(models.Model):
         with zipfile.ZipFile(
             stream, 'w', compression=zipfile.ZIP_STORED, allowZip64=True,
         ) as zf:
-            zf.write(
-                os.path.join(dump_dir, 'dump.sql'), 'dump.sql',
-                compress_type=zipfile.ZIP_DEFLATED,
-            )
-            zf.write(
-                os.path.join(dump_dir, 'manifest.json'), 'manifest.json',
-                compress_type=zipfile.ZIP_DEFLATED,
-            )
+            self._zip_add_file(zf, os.path.join(dump_dir, 'dump.sql'), 'dump.sql',
+                               compress_type=zipfile.ZIP_DEFLATED)
+            self._zip_add_file(zf, os.path.join(dump_dir, 'manifest.json'), 'manifest.json',
+                               compress_type=zipfile.ZIP_DEFLATED)
             if not with_filestore or not os.path.exists(filestore):
                 return
             filestore_root = os.path.realpath(filestore)
@@ -924,7 +1087,7 @@ class BackupJob(models.Model):
                     except ValueError:
                         continue
                     try:
-                        zf.write(real_fpath, arcname)
+                        self._zip_add_file(zf, real_fpath, arcname)
                     except FileNotFoundError:
                         # The attachment was unlinked (gc/vacuum) between
                         # os.walk listing it and us reading it. It is no longer
@@ -935,6 +1098,21 @@ class BackupJob(models.Model):
                             fpath,
                         )
     
+    _ZIP_COPY_BUFFER = 1024 * 1024
+
+    @classmethod
+    def _zip_add_file(cls, zf, path, arcname, compress_type=None):
+        """``ZipFile.write`` with a 1 MiB copy buffer instead of its fixed 8 KiB.
+
+        Same entry (name, timestamp, permissions, ZIP64 when needed), in far
+        fewer read and write calls on a filestore of many gigabytes.
+        """
+        zinfo = zipfile.ZipInfo.from_file(
+            path, arcname, strict_timestamps=getattr(zf, '_strict_timestamps', True))
+        zinfo.compress_type = zf.compression if compress_type is None else compress_type
+        with open(path, 'rb') as source, zf.open(zinfo, 'w') as target:
+            shutil.copyfileobj(source, target, cls._ZIP_COPY_BUFFER)
+
     def _verify_backup_integrity(self, backup_file_path):
         """Verify backup file integrity."""
         self._log("Verifying backup integrity")
@@ -1321,7 +1499,20 @@ class BackupJob(models.Model):
                                 job.id, job.attempt_count)
                 job._log(f"Attempt {job.attempt_count} did not finish: the Odoo process stopped "
                          f"during the backup.")
-            if previous_status == 'running' and job.attempt_count >= self._MAX_ATTEMPTS:
+            # A stopped attempt may have finished its upload: if so, record that
+            # file instead of making and uploading another backup.
+            recovered = None
+            if previous_status == 'running':
+                try:
+                    with self.env.cr.savepoint():
+                        recovered = job._recover_stopped_upload()
+                except Exception as error:
+                    _logger.exception('Backup job %s: looking for the stopped upload failed', job.id)
+                    job._log(f"Could not look for the file the stopped attempt was uploading: {error}")
+            if recovered:
+                result = recovered
+                self._cleanup_stale_temp_files()  # free what the stopped attempt left behind
+            elif previous_status == 'running' and job.attempt_count >= self._MAX_ATTEMPTS:
                 message = job._stopped_process_message(stopped_after)
                 job.write({'status': 'error', 'error_message': message, 'end_time': fields.Datetime.now()})
                 self._cleanup_stale_temp_files()  # free what the stopped attempts left behind
@@ -1335,7 +1526,7 @@ class BackupJob(models.Model):
                 cpu = suspended_cpu_limit()
                 try:
                     with self.env.cr.savepoint(), cpu:
-                        result = job._process_backup()
+                        result = job.with_context(backup_queue_attempt=True)._process_backup()
                 except Exception as error:
                     _logger.exception('Backup job %s failed', job.id)
                     job.write({'status': 'error', 'error_message': str(error), 'end_time': fields.Datetime.now()})
@@ -1348,6 +1539,9 @@ class BackupJob(models.Model):
             # cleanup: if the process stops during those, the uploaded files
             # stay recorded and the backup is not made and uploaded again.
             job._commit_attempt()
+            # The outcome is saved: what this attempt recorded before uploading
+            # is no longer needed (committed with the progress below).
+            self.env['backup.job.upload'].sudo().search([('job_id', '=', job.id)]).unlink()
             job.config_id._finish_backup(job, result)
             remaining = self.search_count([('status', '=', 'pending')])
             if not self._commit_queue_progress(_index + 1, remaining):

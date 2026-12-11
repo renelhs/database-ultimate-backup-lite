@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 
-import hashlib
 import os
 import shutil
 import tempfile
+import time
 import datetime
 import logging
 
@@ -143,7 +143,9 @@ class BackupProviderLocal(models.Model):
                 used = self._get_directory_size(self.backup_directory)
                 if used + os.path.getsize(backup_file_path) > self.max_directory_size_gb * 1024**3:
                     raise UserError("Maximum backup directory size would be exceeded.")
-            fd, staging = tempfile.mkstemp(prefix='.upload-', dir=target_dir)
+            # The staging name carries the backup's name, so the copy a stopped
+            # process leaves behind can be found and removed (discard_partial_upload).
+            fd, staging = tempfile.mkstemp(prefix=f'.{remote_filename}.', suffix='.part', dir=target_dir)
             os.close(fd)
             try:
                 shutil.copyfile(backup_file_path, staging)
@@ -360,21 +362,74 @@ class BackupProviderLocal(models.Model):
         return total_size
     
     def _verify_backup_integrity(self, file1, file2):
-        """Verify that two files are identical."""
+        """Verify that two files are identical.
+
+        Compares them in 1 MiB blocks: no hash to compute, and it stops at the
+        first difference. Hashing both files read each one in 4 KiB blocks and
+        cost two SHA-256 passes over the whole backup.
+        """
+        block = 1024 * 1024
         try:
-            def get_file_hash(filepath):
-                digest = hashlib.sha256()
-                with open(filepath, "rb") as f:
-                    for chunk in iter(lambda: f.read(4096), b""):
-                        digest.update(chunk)
-                return digest.hexdigest()
-            
-            return get_file_hash(file1) == get_file_hash(file2)
-            
+            if os.path.getsize(file1) != os.path.getsize(file2):
+                return False
+            with open(file1, 'rb') as first, open(file2, 'rb') as second:
+                while True:
+                    chunk = first.read(block)
+                    if chunk != second.read(block):
+                        return False
+                    if not chunk:
+                        return True
         except Exception as e:
             _logger.warning("Backup integrity verification failed: %s", str(e))
             return False
-    
+
+    def discard_partial_upload(self, remote_filename):
+        """Remove the staging copies an upload of ``remote_filename`` left behind."""
+        require_backup_admin(self)
+        validate_filename(remote_filename)
+        self.ensure_one()
+        stem = f'.{remote_filename}.'
+        return self._remove_partial_files(lambda name: name.startswith(stem) and name.endswith('.part'))
+
+    def sweep_stale_partial_uploads(self, max_age_seconds=24 * 3600):
+        """Remove staging copies untouched for a day, those of older versions included.
+
+        Older versions staged copies as ``.upload-XXXXXXXX`` without the backup's
+        name. A copy in progress is written to all the time, so one whose
+        modification time is a day old belongs to a process that stopped.
+        """
+        require_backup_admin(self)
+        self.ensure_one()
+        limit = time.time() - max_age_seconds
+
+        def stale(name, path):
+            if not (name.startswith('.upload-') or (name.startswith('.') and name.endswith('.part'))):
+                return False
+            try:
+                return os.lstat(path).st_mtime < limit
+            except OSError:
+                return False
+        return self._remove_partial_files(stale, with_path=True)
+
+    def _remove_partial_files(self, matches, with_path=False):
+        if not self.backup_directory or not os.path.isdir(self.backup_directory):
+            return 0
+        removed = 0
+        for root, _dirs, files in os.walk(self.backup_directory):
+            for name in files:
+                path = os.path.join(root, name)
+                if not (matches(name, path) if with_path else matches(name)):
+                    continue
+                try:
+                    if os.path.islink(path):
+                        continue
+                    os.remove(confined_path(self.backup_directory, path))
+                    removed += 1
+                    _logger.info("Removed an unfinished backup copy: %s", path)
+                except (OSError, ValidationError) as error:
+                    _logger.warning("Could not remove the unfinished backup copy %s: %s", path, error)
+        return removed
+
     # Validation methods
     @api.constrains('backup_directory')
     def _check_backup_directory(self):

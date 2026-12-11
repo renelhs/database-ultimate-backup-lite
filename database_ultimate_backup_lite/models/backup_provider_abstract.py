@@ -155,6 +155,35 @@ class BackupProviderAbstract(models.AbstractModel):
         pass
     
     @api.private
+    def discard_partial_upload(self, remote_filename):
+        """Remove what an upload of ``remote_filename`` left when its process stopped.
+
+        Called only for a name the queue recorded just before that upload
+        began, so everything removed here is provably this module's own. The
+        default does nothing: on most services an unfinished upload is never
+        visible and expires by itself. Returns how many leftovers were removed.
+        """
+        return 0
+
+    @api.private
+    def sweep_stale_partial_uploads(self):
+        """Remove unfinished uploads abandoned long ago, before any name was recorded.
+
+        Runs with the retention cleanup. The default does nothing. Returns how
+        many leftovers were removed.
+        """
+        return 0
+
+    @staticmethod
+    def _partial_upload_name(remote_filename):
+        """Name an upload is written under until it is complete.
+
+        It ends in ``.part``, so it is never listed, counted or restored as a
+        backup, and starts with a dot, so it stays out of plain listings.
+        """
+        return f'.{remote_filename}.part'
+
+    @api.private
     @abstractmethod
     def list_backups(self, prefix=None):
         """

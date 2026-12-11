@@ -411,6 +411,12 @@ class BackupConfig(models.Model):
         
         for provider in self.all_providers:
             try:
+                # Unfinished copies abandoned long ago (stopped processes)
+                try:
+                    provider.sweep_stale_partial_uploads()
+                except Exception:
+                    _logger.exception("Could not remove unfinished uploads from provider %s", provider.name)
+
                 # Get list of backups
                 backups = self._get_owned_backups(provider)
                 
