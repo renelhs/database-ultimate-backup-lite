@@ -6,6 +6,11 @@ import re
 import socket
 import uuid
 
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None
+
 from odoo.exceptions import AccessError, ValidationError
 from odoo.tools import config
 
@@ -93,6 +98,66 @@ def cron_time_limit():
         return cron_limit, f"limit_time_real_cron = {cron_limit}"
     return (config['limit_time_real'] or 0,
             f"limit_time_real, applied because limit_time_real_cron is {cron_limit}")
+
+
+class suspended_cpu_limit:
+    """Lift the CPU-time limit of this Odoo worker while a backup runs.
+
+    In prefork mode Odoo allows each unit of work ``limit_time_cpu`` seconds
+    of CPU (60 by default): before every request and every round of scheduled
+    actions, the worker sets RLIMIT_CPU to the CPU time it has used plus that
+    allowance, and exits when the kernel sends SIGXCPU. A backup is one unit
+    of work that compresses, hashes, checks, encrypts and uploads the whole
+    archive, so a large one needs far more than a web request does. The limit
+    is raised to the hard limit for the duration and set again the way Odoo
+    does on leaving. Odoo's real-time limit for scheduled actions still
+    applies, and stops a backup that hangs.
+
+    Does nothing where no such limit is in force: threaded mode, Windows.
+    ``limit`` is the allowance that was lifted (None if none was) and
+    ``used`` the CPU seconds spent inside the block.
+    """
+
+    def __init__(self):
+        self.limit = None
+        self.used = 0.0
+        self._started = None
+
+    @staticmethod
+    def _cpu_seconds():
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        return usage.ru_utime + usage.ru_stime
+
+    def __enter__(self):
+        if resource is None:
+            return self
+        self._started = self._cpu_seconds()
+        try:
+            soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
+            if soft not in (resource.RLIM_INFINITY, hard):
+                resource.setrlimit(resource.RLIMIT_CPU, (hard, hard))
+                self.limit = config['limit_time_cpu']
+        except (ValueError, OSError):
+            pass  # the limit stays as Odoo set it
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if self._started is None:
+            return
+        cpu = self._cpu_seconds()
+        self.used = cpu - self._started
+        if self.limit is None:
+            return
+        # Not the value saved on entering: the backup has used more CPU than
+        # that, and the kernel would send SIGXCPU at once.
+        try:
+            _soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
+            soft = int(cpu + self.limit)
+            if hard != resource.RLIM_INFINITY:
+                soft = min(soft, hard)
+            resource.setrlimit(resource.RLIMIT_CPU, (soft, hard))
+        except (ValueError, OSError):
+            pass
 
 
 MEMORY_FILESYSTEMS = frozenset({'tmpfs', 'ramfs'})

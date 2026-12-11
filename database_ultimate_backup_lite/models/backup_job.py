@@ -24,7 +24,7 @@ from odoo import models, fields, api, tools
 from odoo.exceptions import UserError
 from .backup_utils import (
     cron_time_limit, directory_size, filesystem_type, MEMORY_FILESYSTEMS, process_origin,
-    process_token, require_backup_admin, validate_filename,
+    process_token, require_backup_admin, suspended_cpu_limit, validate_filename,
 )
 from odoo.tools.misc import exec_pg_environ, find_pg_tool
 
@@ -885,11 +885,8 @@ class BackupJob(models.Model):
         Compression strategy: dump.sql and manifest.json are DEFLATEd (text,
         compresses well). Filestore entries are STOREd: attachments are
         already-compressed binaries (images, PDFs, ...) where DEFLATE costs a
-        lot of CPU for negligible size gain — enough that on a large filestore
-        the cron worker burns through its ``limit_time_cpu`` (default 600s)
-        mid-archive and gets SIGKILL'd before any commit, leaving no job
-        record and no failure email. zipfile reads both methods transparently
-        on restore, so this is purely a cost-side change.
+        lot of CPU for negligible size gain. zipfile reads both methods
+        transparently on restore, so this is purely a cost-side change.
 
         allowZip64 is mandatory: real filestores routinely exceed the 4 GiB
         ZIP32 limit.
@@ -1313,13 +1310,15 @@ class BackupJob(models.Model):
                 break
             job_id, previous_status, now = row
             job = self.browse(job_id)
+            stopped_after = None
             if previous_status == 'running':
+                stopped_after = (now - job.start_time).total_seconds()
                 _logger.warning("Backup job %s: the Odoo process stopped during attempt %s",
                                 job.id, job.attempt_count)
                 job._log(f"Attempt {job.attempt_count} did not finish: the Odoo process stopped "
                          f"during the backup.")
             if previous_status == 'running' and job.attempt_count >= self._MAX_ATTEMPTS:
-                message = job._stopped_process_message()
+                message = job._stopped_process_message(stopped_after)
                 job.write({'status': 'error', 'error_message': message, 'end_time': fields.Datetime.now()})
                 self._cleanup_stale_temp_files()  # free what the stopped attempts left behind
                 result = {'success': False, 'message': message, 'backup_job': job}
@@ -1329,13 +1328,22 @@ class BackupJob(models.Model):
             elif not job._start_attempt(now):
                 continue  # another runner took the job over
             else:
+                cpu = suspended_cpu_limit()
                 try:
-                    with self.env.cr.savepoint():
+                    with self.env.cr.savepoint(), cpu:
                         result = job._process_backup()
                 except Exception as error:
                     _logger.exception('Backup job %s failed', job.id)
                     job.write({'status': 'error', 'error_message': str(error), 'end_time': fields.Datetime.now()})
                     result = {'success': False, 'message': str(error), 'backup_job': job}
+                if cpu.limit is not None and cpu.used > cpu.limit:
+                    job._log(f"The backup used {cpu.used:.0f} seconds of CPU time, more than the "
+                             f"{cpu.limit} seconds Odoo allows a task (limit_time_cpu). That limit "
+                             f"is lifted while a backup runs, so the worker was not stopped.")
+            # Save the outcome before the notification and the retention
+            # cleanup: if the process stops during those, the uploaded files
+            # stay recorded and the backup is not made and uploaded again.
+            self.env['ir.cron']._commit_progress()
             job.config_id._finish_backup(job, result)
             remaining = self.search_count([('status', '=', 'pending')])
             if not self.env['ir.cron']._commit_progress(1, remaining=remaining):
@@ -1364,9 +1372,23 @@ class BackupJob(models.Model):
         except psycopg2.errors.LockNotAvailable:
             return False
 
-    def _stopped_process_message(self):
+    def _stopped_process_message(self, stopped_after=None):
+        """Explain a backup whose process stopped on every attempt.
+
+        ``stopped_after`` is how long after its start the last attempt was
+        found stopped, in seconds. Well short of Odoo's time limit, it rules
+        that limit out, and the message must not send the administrator to
+        raise a setting that had no part in the failure.
+        """
         limit, setting = cron_time_limit()
-        if limit:
+        elsewhere = ("a memory limit (limit_memory_soft, limit_memory_hard), a process killed by "
+                     "the system or a server restart")
+        if limit and stopped_after is not None and stopped_after < limit * 0.75:
+            cause = (f"The last attempt was found stopped {stopped_after / 60:.0f} minutes after it "
+                     f"started, well short of the {limit} seconds Odoo allows a scheduled action "
+                     f"({setting}), so that time limit is not the cause. Look in the server log, "
+                     f"at the time of each attempt, for {elsewhere}.")
+        elif limit:
             cause = (f"Odoo stops scheduled actions that run longer than {limit} seconds ({setting}): "
                      f"set limit_time_real_cron in odoo.conf well above the time a backup takes. "
                      f"A memory limit (limit_memory_soft, limit_memory_hard) or a server restart "

@@ -192,14 +192,14 @@ A unique suffix is always appended to prevent a repeated filename template from 
 Backups, manual ones included, run in Odoo's cron worker, which is bound by `limit_time_real_cron`; when that option is not set, Odoo applies `limit_time_real` (120 seconds by default). On large databases the worker is killed before the dump or upload finishes. Adjust `odoo.conf` and restart Odoo; these values suit a 20-50 GB backup:
 
 ```ini
-limit_time_cpu = 5400
 limit_time_real_cron = 10800
 limit_memory_soft = 2147483648
 limit_memory_hard = 2684354560
 ```
 
 - **Time:** aim for 2-3 times the duration your backup jobs actually take (see the job's **Duration**).
-- **Interrupted backups:** when Odoo stops a backup (time limit, memory limit or restart), the queue starts it once more and then marks it as failed, naming the time limit Odoo applied. The temporary files of the stopped attempt are removed before the next backup starts.
+- **CPU time:** `limit_time_cpu` does not need to be raised for backups. In multi-worker mode Odoo stops a worker that uses more CPU time than this in one task; the module lifts the limit while a backup runs and sets it again when the backup ends. Versions before 20.0.1.2.1 needed a higher value.
+- **Interrupted backups:** when Odoo stops a backup (time limit, memory limit or restart), the queue starts it once more and then marks it as failed. The message names the time limit Odoo applied, or points to the server log when the backup stopped well before that limit. The temporary files of the stopped attempt are removed before the next backup starts.
 - **Memory:** keep both memory limits at least at Odoo's defaults (2 GB soft, 2.5 GB hard). They limit virtual memory per worker, not physical RAM; lower values can make backups fail with "Cannot allocate memory".
 - **Comments:** `odoo.conf` only accepts comments on their own line (starting with `;` or `#`). A line such as `limit_memory_hard = 2684354560 ; 2.5 GB` keeps the comment as part of the value and Odoo fails to start.
 
