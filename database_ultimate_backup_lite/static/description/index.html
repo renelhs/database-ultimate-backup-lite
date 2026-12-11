@@ -606,10 +606,10 @@
                                     </p>
                                     <pre style="background-color: #f6f8fa; color: #293445; padding: 12px 15px; border-radius: 4px; white-space: pre-wrap;"><code>limit_memory_soft = 2147483648
 limit_memory_hard = 2684354560
-limit_time_cpu = 5400
 limit_time_real_cron = 10800</code></pre>
                                     <ul style="color: #64728f;">
                                         <li><strong>Time:</strong> <code>limit_time_real_cron</code> caps the total backup time. When it is not set, Odoo uses <code>limit_time_real</code> (120 seconds by default), which is far too short for large backups. Aim for 2-3 times the duration your backup jobs actually take.</li>
+                                        <li><strong>CPU time:</strong> <code>limit_time_cpu</code> does not need to be raised for backups: the module lifts that limit while a backup runs.</li>
                                         <li><strong>Memory:</strong> keep both memory limits at least at Odoo's defaults (2 GB soft, 2.5 GB hard). They limit virtual memory per worker, not physical RAM; lower values can make backups fail with "Cannot allocate memory".</li>
                                         <li><strong>Comments:</strong> write each comment on its own line; <code>odoo.conf</code> does not accept comments after a value.</li>
                                     </ul>
@@ -642,11 +642,43 @@ limit_time_real_cron = 10800</code></pre>
                              class="tab-pane fade show" id="releases"
                              role="tabpanel">
 
+                            <!-- Version 18.0.1.4.1 -->
+                            <div class="row pt-5 m-0">
+                                <div class="col-md-3">
+                                    <h4 style="font-size:16px; font-weight:600; color:#514F4F; margin:0; line-height:26px;">
+                                        Latest Release 18.0.1.4.1
+                                    </h4>
+                                    <span style="font-size:14px; color:#7A7979; display:block; margin-bottom:20px;">
+                                        December 9, 2026
+                                    </span>
+                                </div>
+                                <div class="col-md-8">
+                                    <div style="padding:0 0 40px">
+                                        <div style="margin:0 0 10px">
+                                            <div style="display:inline-block; padding:4px 12px; color:#fff; background-color:#dc3545; border-radius:20px; margin-right: 8px;">
+                                                Fixed
+                                            </div>
+                                            <div style="display:inline-block; padding:4px 12px; color:#fff; background-color:#17a2b8; border-radius:20px; margin-right: 8px;">
+                                                Improved
+                                            </div>
+                                        </div>
+                                        <div class="d-flex m-0" style="color:#7A7979;">
+                                            <ul class="pl-3 mb-0">
+                                                <li><strong>Large backups are no longer stopped by Odoo's CPU limit</strong> - in multi-worker mode, Odoo stops a worker that uses more than <code>limit_time_cpu</code> seconds of CPU time in one task. Large backups passed that limit and ended as failed, sometimes after the file had reached the destination. The limit no longer applies while a backup runs; <code>limit_time_real_cron</code> still does.</li>
+                                                <li><strong>Finished backups stay recorded</strong> - the result is saved as soon as the backup ends, so a stop during the notification or the retention cleanup no longer makes the same backup run and upload again.</li>
+                                                <li><strong>Accurate failure message</strong> - when a backup stopped well before Odoo's time limit, the message no longer advises raising <code>limit_time_real_cron</code>; it points to the server log instead.</li>
+                                                <li><strong>Upgrade note</strong> - no database change and no new Python packages. <code>limit_time_cpu</code> no longer needs to be raised for backups.</li>
+                                            </ul>
+                                        </div>
+                                    </div>
+                                    <div style="padding:0 0 0; border-bottom:1px solid #E3E3E3"></div>
+                                </div>
+                            </div>
                             <!-- Version 18.0.1.4.0 -->
                             <div class="row pt-5 m-0">
                                 <div class="col-md-3">
                                     <h4 style="font-size:16px; font-weight:600; color:#514F4F; margin:0; line-height:26px;">
-                                        Latest Release 18.0.1.4.0
+                                        Version 18.0.1.4.0
                                     </h4>
                                     <span style="font-size:14px; color:#7A7979; display:block; margin-bottom:20px;">
                                         December 8, 2026
@@ -1087,7 +1119,7 @@ limit_time_real_cron = 10800</code></pre>
 
 <div class="footer" style="text-align: center; padding: 40px 20px; color: #777; font-size: 0.9em; background-color: #f9f9f9; margin-top: 40px;">
     <p style="margin: 5px 0;"><strong>Database Ultimate Backup Lite for Odoo 18.0</strong></p>
-    <p style="margin: 5px 0;">Version 1.4.0 | Licensed under MIT | Free</p>
+    <p style="margin: 5px 0;">Version 1.4.1 | Licensed under MIT | Free</p>
     <p style="margin: 5px 0;">Developed by René Hechavarría</p>
     <p style="margin-top: 15px; font-style: italic;">
         Free local &amp; SFTP backup solution with automated scheduling,

@@ -5,6 +5,21 @@ All notable changes to the Database Ultimate Backup Lite module will be document
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [18.0.1.4.1] - 2026-12-09
+
+### Fixed
+
+- **Large backups are no longer stopped by `limit_time_cpu`**: in multi-worker mode (`workers` above 0), Odoo stops a worker that uses more than `limit_time_cpu` seconds of CPU time in one task (60 by default). A backup compresses, checks and uploads the whole archive in one task, so a large backup passed the limit and its worker was stopped, sometimes in the last seconds of the upload: the file reached the destination, but the backup was started again and marked as failed after its second attempt. The module now lifts this limit while a backup runs and sets it again when the backup ends. `limit_time_real_cron` still limits how long a backup may take. When a backup uses more CPU time than the limit, its log says so.
+- **A finished backup stays recorded when Odoo stops right after the upload**: the outcome of a backup was saved only after the notification and the retention cleanup. When the process stopped during those, the uploaded file was left without a record: the backup ran again, and the retention policy never deleted the first file. The outcome is now saved as soon as the backup ends.
+- **The failure message no longer blames a time limit that was not reached**: after two stopped attempts, the message always advised raising `limit_time_real_cron`, even when the backup had stopped after a few minutes under a limit of several hours. When the last attempt stopped well short of the limit, the message now says the limit is not the cause and points to the server log.
+
+### Upgrade notes
+
+- No database change and no new Python dependency. `limit_time_cpu` no longer needs to be raised for backups; a value already raised can stay.
+- A backup stopped at the end of its upload before this version may have left its file at the destination while the job shows an error. The retention policy only deletes the files of recorded successful backups, so delete such files by hand.
+
+---
+
 ## [18.0.1.4.0] - 2026-12-08
 
 ### Added
