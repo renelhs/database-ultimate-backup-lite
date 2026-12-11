@@ -67,7 +67,7 @@
     'maintainer': "René Hechavarría",
 
     'category': 'Administration',
-    'version': '19.0.1.7.0',
+    'version': '19.0.1.7.1',
 
     # Module dependencies
     'depends': ['base'],
